@@ -41,6 +41,7 @@ build-backend = "setuptools.build_meta"
 packages = ["talk_phone"]
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 py-modules = [
+  "talk_local_desktop",
   "talk_config",
   "talk_live_audio",
   "talk_live_browser",
