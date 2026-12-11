@@ -67,6 +67,7 @@ import talk_input_attachments  # noqa: E402
 import talk_live_config  # noqa: E402
 import talk_live_routes  # noqa: E402
 import talk_native_surface  # noqa: E402
+import talk_local_desktop  # noqa: E402
 import talk_realtime  # noqa: E402
 import talk_recipients  # noqa: E402
 import talk_relay  # noqa: E402
@@ -519,6 +520,29 @@ def _resolve_voice(requested) -> str:
 # -- routes -------------------------------------------------------------------
 
 
+@router.post("/local/offer")
+async def local_offer(request: Request):
+    require_dashboard_auth(request)
+    if not _is_loopback(request) or not talk_local_desktop.enabled():
+        raise HTTPException(status_code=404, detail="Desktop preview unavailable")
+    body = await _json_body(request)
+    try:
+        return await asyncio.wait_for(talk_local_desktop.answer(body.get("ticket"), body.get("sdp")), 18)
+    except (talk_local_desktop.PreviewError, talk_config.TalkConfigError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        raise HTTPException(status_code=502, detail="OpenLiveKit connection failed") from None
+
+
+@router.post("/local/close")
+async def local_close(request: Request):
+    require_dashboard_auth(request)
+    if not _is_loopback(request) or not talk_local_desktop.enabled():
+        raise HTTPException(status_code=404, detail="Desktop preview unavailable")
+    body = await _json_body(request)
+    return {"ok": await talk_local_desktop.stop(body.get("peer"))}
+
+
 @router.get("/status")
 async def talk_status(request: Request) -> dict:
     """Readiness for the page: which auth lane, which model, which voices.
@@ -528,6 +552,16 @@ async def talk_status(request: Request) -> dict:
     """
 
     require_dashboard_auth(request)
+    if talk_local_desktop.enabled():
+        try:
+            talk_local_desktop.settings()
+            ready, detail = True, "OpenLiveKit Desktop preview ready"
+        except (talk_config.TalkConfigError, talk_local_desktop.PreviewError) as exc:
+            ready, detail = False, str(exc)
+        return {"ok": True, "configured": ready, "source": "local", "detail": detail,
+                "model": talk_config.talk_local_model(), "voice": "default", "voices": ["default"],
+                "voiceMode": "native", "version": talk_tools.plugin_version(),
+                "taskContinuity": {"supported": False}}
     # Read once, off the event loop, and hand the same document to both descriptors.
     input_capabilities = await asyncio.to_thread(_input_capabilities, request)
     try:
@@ -597,6 +631,13 @@ async def create_session(request: Request) -> dict:
 
     require_dashboard_auth(request)
     body = await _json_body(request)
+    if talk_local_desktop.enabled():
+        if body.get("surface") != "desktop" or body.get("task") is not None or not _is_loopback(request):
+            raise HTTPException(status_code=409, detail="OpenLiveKit preview only supports standalone local Desktop.")
+        try:
+            return talk_local_desktop.issue()
+        except (talk_local_desktop.PreviewError, talk_config.TalkConfigError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
     _resolve_turn_detection()
     languages = _resolve_languages()
     # Retention runs on every call start, journaled or not, so switching the

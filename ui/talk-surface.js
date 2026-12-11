@@ -1015,7 +1015,7 @@ function createTalkSurface(SDK) {
         this.audio.style.display = "none";
         document.body.appendChild(this.audio);
         peer.addEventListener("track", (event) => {
-          const stream = event.streams[0];
+          const stream = event.streams[0] || (event.track ? new MediaStream([event.track]) : null);
           if (this.audio && stream) this.audio.srcObject = stream;
           if (stream && this.task) this.meter(stream, "output");
         });
@@ -1059,6 +1059,35 @@ function createTalkSurface(SDK) {
     }
 
     async postOffer(offer) {
+      if (this.session.transport === "local-realtime") {
+        if (this.peer.iceGatheringState !== "complete") {
+          await new Promise((resolve) => {
+            const peer = this.peer;
+            const complete = () => {
+              if (peer.iceGatheringState === "complete") done();
+            };
+            const done = () => {
+              window.clearTimeout(timer);
+              peer.removeEventListener("icegatheringstatechange", complete);
+              resolve();
+            };
+            const timer = window.setTimeout(done, 3000);
+            peer.addEventListener("icegatheringstatechange", complete);
+          });
+        }
+        if (this.closed || !this.peer?.localDescription) throw new Error("OpenLiveKit call was cancelled");
+        const res = await apiCall("/local/offer", {
+          method: "POST", body: JSON.stringify({ticket: this.session.previewTicket,
+                                                sdp: this.peer.localDescription.sdp})
+        }, OFFER_TIMEOUT_MS);
+        if (this.closed && res.previewPeer) {
+          void apiCall("/local/close", {method: "POST", body: JSON.stringify({peer: res.previewPeer})})
+            .catch(() => {});
+          throw new Error("OpenLiveKit call was cancelled");
+        }
+        this.previewPeer = res.previewPeer;
+        return res.sdp;
+      }
       const controller = new AbortController();
       this.offerAbort = controller;
       const timer = window.setTimeout(() => controller.abort(), OFFER_TIMEOUT_MS);
@@ -1088,6 +1117,11 @@ function createTalkSurface(SDK) {
       if (this.startAbort) this.startAbort.abort();
       this.startAbort = null;
       if (this.task) this.task.close(beforeTaskClose);
+      if (this.previewPeer) {
+        const peer = this.previewPeer;
+        this.previewPeer = null;
+        void apiCall("/local/close", {method: "POST", body: JSON.stringify({peer})}).catch(() => {});
+      }
       // Teardown is idempotent and each step is guarded so a throw in one can
       // never skip the rest. (A throw in abortCascade() used to leave the
       // channel/peer open, so the server kept listening even though the UI
@@ -1215,7 +1249,8 @@ function createTalkSurface(SDK) {
         case "session.created": {
           // Only the unbound native Desktop lane owns these local controls.
           // Bound-task tools keep their canonical authorization/journaling path.
-          if (this.task || this.live || this.cascade || !SDK.realtimeSessionPatch) break;
+          if (this.task || this.live || this.cascade || this.session.transport === "local-realtime" ||
+              !SDK.realtimeSessionPatch) break;
           try {
             const patch = SDK.realtimeSessionPatch(event.session);
             if (!patch || !Array.isArray(patch.tools)) break;
